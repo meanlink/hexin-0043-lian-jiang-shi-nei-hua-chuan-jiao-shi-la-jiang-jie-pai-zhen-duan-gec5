@@ -1,3 +1,5 @@
+import math
+
 from core.errors import DomainError
 
 
@@ -38,3 +40,50 @@ def detail(conn, segment_id):
     if row is None:
         raise DomainError(404, "Synthetic segment not found")
     return row
+
+
+def segment_sla(conn, segment_id):
+    """单段从封段到出结果的可回查耗时（毫秒）。"""
+    row = conn.execute(
+        """SELECT id, reference, state, sealed_at, diagnosed_at,
+                  EXTRACT(EPOCH FROM (diagnosed_at - sealed_at)) * 1000 AS turnaround_ms
+           FROM rowing_segments
+           WHERE id=%s AND sealed_at IS NOT NULL AND diagnosed_at IS NOT NULL""",
+        (segment_id,),
+    ).fetchone()
+    if row is None:
+        raise DomainError(404, "No sealed-and-resolved segment timing to trace")
+    row["turnaround_ms"] = round(row["turnaround_ms"], 3)
+    row["within_3000ms"] = row["turnaround_ms"] <= 3000
+    return row
+
+
+def sla_summary(conn, *, limit=60):
+    """最近一批已出结果段的回查 SLA：p95 与 3000ms 达标比例。
+
+    覆盖“一次连封 60 段，95% 的段不超过 3000 毫秒”的验收口径。
+    """
+    rows = conn.execute(
+        """SELECT id,
+                  EXTRACT(EPOCH FROM (diagnosed_at - sealed_at)) * 1000 AS turnaround_ms
+           FROM rowing_segments
+           WHERE sealed_at IS NOT NULL AND diagnosed_at IS NOT NULL
+           ORDER BY diagnosed_at DESC
+           LIMIT %s""",
+        (limit,),
+    ).fetchall()
+    latencies = sorted(row["turnaround_ms"] for row in rows)
+    if not latencies:
+        return {"segments": 0, "p95_turnaround_ms": None,
+                "within_3000ms_pct": None, "target_ms": 3000}
+    # 最近秩百分位：p95 是第 ceil(0.95·n) 小的值（0 基索引再减 1），
+    # 因此 p95 ≤ 3000 等价于至少 95% 的段达标（n=60 时即至少 57 段）。
+    rank = min(len(latencies) - 1, max(0, math.ceil(0.95 * len(latencies)) - 1))
+    p95 = round(latencies[rank], 3)
+    within = sum(1 for value in latencies if value <= 3000)
+    return {
+        "segments": len(latencies),
+        "p95_turnaround_ms": p95,
+        "within_3000ms_pct": round(100.0 * within / len(latencies), 2),
+        "target_ms": 3000,
+    }

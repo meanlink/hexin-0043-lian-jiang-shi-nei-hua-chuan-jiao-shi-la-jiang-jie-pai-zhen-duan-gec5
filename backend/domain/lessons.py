@@ -14,6 +14,13 @@ def assign(conn, segment, body: CardIn, actor):
     kind = FAULTS.get(window["verdict"]) if window else None
     if kind is None:
         raise DomainError(409, "A complete stroke does not warrant a corrective drill")
+    # 中断恢复或重试后，同一异常窗口只允许一张补练卡。
+    existing = conn.execute(
+        "SELECT 1 FROM drill_cards WHERE segment_id=%s AND start_tick=%s",
+        (segment["id"], body.start_tick),
+    ).fetchone()
+    if existing is not None:
+        raise DomainError(409, "A drill card already exists for this stroke window")
     conn.execute(
         "INSERT INTO drill_cards(segment_id,start_tick,drill,coach_ref,assigned_by) VALUES (%s,%s,%s,%s,%s)",
         (segment["id"], body.start_tick, kind, body.coach_ref, actor),
